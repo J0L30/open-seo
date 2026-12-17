@@ -2,8 +2,9 @@
  * Free data sources for the free SEO tools. No API keys, no paid accounts:
  * Google Suggest for keyword ideas, DuckDuckGo HTML for search-result pages,
  * Common Crawl URL index for pages discovered on a domain, URLhaus and
- * ScanMalware for malware/phishing checks, SSL Labs for TLS grades, and W3C
- * Validator for HTML validity.
+ * ScanMalware for malware/phishing checks, SSL Labs for TLS grades, W3C
+ * Validator for HTML validity, and SeoData for keyword search volume, CPC
+ * and competition by country.
  *
  * Every fetch has a short timeout and a browser-like User-Agent so public
  * endpoints answer instead of blocking the Workers runtime.
@@ -264,6 +265,21 @@ export async function checkSourceHealth(): Promise<SourceHealth[]> {
       const start = Date.now();
       const res = await fetch(
         "https://validator.w3.org/nu/?doc=https://example.com&out=json",
+        {
+          headers: { "User-Agent": UA, Accept: "application/json" },
+          signal: AbortSignal.timeout(10_000),
+        },
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return Date.now() - start;
+    }),
+  );
+
+  results.push(
+    await probeSource("seodata", async () => {
+      const start = Date.now();
+      const res = await fetch(
+        "https://app.seodata.dev/v1/keyword?q=seo&country=us",
         {
           headers: { "User-Agent": UA, Accept: "application/json" },
           signal: AbortSignal.timeout(10_000),
@@ -760,6 +776,50 @@ export async function fetchW3CValidator(
         valid: errors === 0,
         errorCount: errors,
         warningCount: warnings,
+      };
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// SeoData — keyword search volume, CPC and competition by country.
+// GET https://app.seodata.dev/v1/keyword?q=KEYWORD&country=us
+// No key needed for the first 20 requests/day.
+// Endpoint is behind Cloudflare and could not be probed from this sandbox;
+// fields stay nullable so the integration degrades gracefully if unreachable.
+export type SeoDataResult = {
+  keyword: string;
+  volume: number | null;
+  cpc: number | null;
+  competition: number | null;
+};
+
+export async function fetchSeoData(
+  keyword: string,
+  country = "us",
+): Promise<SeoDataResult | null> {
+  return dedupe(`seodata|${country}|${keyword}`, async () => {
+    return withRetry("seodata", async () => {
+      const url = new URL("https://app.seodata.dev/v1/keyword");
+      url.searchParams.set("q", keyword);
+      url.searchParams.set("country", country);
+
+      const response = await fetch(url.toString(), {
+        headers: { "User-Agent": UA, Accept: "application/json" },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const body = (await response.json()) as {
+        keyword?: string;
+        volume?: number;
+        cpc?: number;
+        competition?: number;
+      };
+      return {
+        keyword: body.keyword ?? keyword,
+        volume: body.volume ?? null,
+        cpc: body.cpc ?? null,
+        competition: body.competition ?? null,
       };
     });
   });

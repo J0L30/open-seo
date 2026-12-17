@@ -6,6 +6,7 @@ import {
   circuitStates,
   failureResponse,
   fetchFreeSerpResults,
+  fetchSeoData,
   guardToolRequest,
   jsonResponse,
   readToolBody,
@@ -66,8 +67,11 @@ export const Route = createFileRoute("/api/competitor-keyword-finder")({
         const serpCircuit = circuitStates().find(
           (c) => c.source === "duckduckgo",
         );
-        if (serpCircuit?.state === "open") {
-          log("circuit_open", { source: "duckduckgo" });
+        const seodataCircuit = circuitStates().find(
+          (c) => c.source === "seodata",
+        );
+        if (serpCircuit?.state === "open" && seodataCircuit?.state === "open") {
+          log("circuit_open", { sources: ["duckduckgo", "seodata"] });
           return serviceUnavailable(TOOL);
         }
 
@@ -103,13 +107,36 @@ export const Route = createFileRoute("/api/competitor-keyword-finder")({
             `site:${value}`,
             MAX_KEYWORDS,
           );
-          const keywords: RankedKeywordRow[] = results.map((result, index) => ({
-            keyword: result.title ?? null,
-            searchVolume: null,
-            difficulty: null,
-            position: index + 1,
-            url: result.url,
-          }));
+
+          // SeoData gives search volume per keyword; difficulty stays null
+          // because no free source publishes it.
+          const keywordEntries = await Promise.allSettled(
+            results.map((result) =>
+              seodataCircuit?.state !== "open"
+                ? fetchSeoData(result.title ?? "").then((r) => ({
+                    keyword: result.title ?? null,
+                    searchVolume: r?.volume ?? null,
+                    difficulty: null,
+                    position: null,
+                    url: result.url,
+                  }))
+                : Promise.resolve({
+                    keyword: result.title ?? null,
+                    searchVolume: null,
+                    difficulty: null,
+                    position: null,
+                    url: result.url,
+                  }),
+            ),
+          );
+
+          const keywords: RankedKeywordRow[] = [];
+          for (const entry of keywordEntries) {
+            if (entry.status === "fulfilled") {
+              keywords.push(entry.value);
+            }
+          }
+
           const result = { target: value, keywords };
           await writeCached(TOOL, key, { ok: true, data: result }, TTL);
           log("source_success", {
