@@ -6,6 +6,7 @@ import {
   circuitStates,
   failureResponse,
   fetchFreeKeywordIdeas,
+  fetchSeoData,
   guardToolRequest,
   jsonResponse,
   readToolBody,
@@ -61,8 +62,14 @@ export const Route = createFileRoute("/api/keyword-generator")({
         const suggestCircuit = circuitStates().find(
           (c) => c.source === "google-suggest",
         );
-        if (suggestCircuit?.state === "open") {
-          log("circuit_open", { source: "google-suggest" });
+        const seodataCircuit = circuitStates().find(
+          (c) => c.source === "seodata",
+        );
+        if (
+          suggestCircuit?.state === "open" &&
+          seodataCircuit?.state === "open"
+        ) {
+          log("circuit_open", { sources: ["google-suggest", "seodata"] });
           return serviceUnavailable(TOOL);
         }
 
@@ -93,14 +100,31 @@ export const Route = createFileRoute("/api/keyword-generator")({
         try {
           log("calling_source", { source: "google-suggest" });
           const ideas = await fetchFreeKeywordIdeas(value);
-          const keywords: KeywordIdea[] = ideas
-            .slice(0, MAX_KEYWORDS)
-            .map((keyword) => ({
-              keyword,
-              // Free sources don't publish search volume or difficulty.
-              searchVolume: null,
-              difficulty: null,
-            }));
+
+          // SeoData gives search volume, CPC and competition per keyword.
+          // Difficulty isn't published by any free source, so it stays null.
+          const keywordEntries = await Promise.allSettled(
+            ideas.slice(0, MAX_KEYWORDS).map((keyword) =>
+              seodataCircuit?.state !== "open"
+                ? fetchSeoData(keyword).then((r) => ({
+                    keyword,
+                    searchVolume: r?.volume ?? null,
+                    difficulty: null,
+                  }))
+                : Promise.resolve({
+                    keyword,
+                    searchVolume: null,
+                    difficulty: null,
+                  }),
+            ),
+          );
+
+          const keywords: KeywordIdea[] = [];
+          for (const entry of keywordEntries) {
+            if (entry.status === "fulfilled") {
+              keywords.push(entry.value);
+            }
+          }
 
           const result = { keyword: value, keywords };
           await writeCached(TOOL, key, { ok: true, data: result }, TTL);
