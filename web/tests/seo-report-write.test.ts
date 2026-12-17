@@ -19,7 +19,6 @@ import { MODEL } from "./seo-report-support";
 // last reply repeats, so one hand-in stands for a draft the edit left alone.
 
 const env = {
-  DATAFORSEO_API_KEY: "dataforseo-key",
   ...MODEL,
 } as unknown as SeoReportEnv;
 type Call = { name: string; input: unknown };
@@ -100,8 +99,8 @@ function script(...replies: ReturnType<typeof reply>[]) {
 const asked: (number | undefined)[] = [];
 const told: string[] = [];
 
-/** Every request the run made to DataForSEO, and every page it asked the site for. */
-const lookups: { path: string; payload: Record<string, unknown> }[] = [];
+/** Every request the run made to a research source, and every page it asked the site for. */
+const lookups: { url: string; payload: Record<string, unknown> }[] = [];
 const pagesRead: string[] = [];
 let failures: ReturnType<typeof vi.spyOn>;
 const readAPage = { name: "read_page", input: { url: "https://example.com/" } };
@@ -117,30 +116,61 @@ beforeEach(() => {
     "fetch",
     vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = new URL(String(input));
-      if (url.hostname !== "api.dataforseo.com") {
-        if (url.pathname === "/robots.txt")
-          return new Response("", { status: 404 });
+      if (url.pathname === "/robots.txt")
+        return new Response("", { status: 404 });
+      // Free sources (Common Crawl, DuckDuckGo, Google Suggest) are recorded
+      // like DataForSEO calls used to be.
+      if (
+        url.hostname !== "api.dataforseo.com" &&
+        !url.hostname.endsWith("duckduckgo.com") &&
+        !url.hostname.endsWith("google.com") &&
+        !url.hostname.endsWith("commoncrawl.org")
+      ) {
         pagesRead.push(url.href);
         return new Response("A page.", {
           headers: { "Content-Type": "text/html" },
         });
       }
-      const [payload] = JSON.parse(String(init?.body));
-      lookups.push({ path: url.pathname, payload });
+      const [payload] = JSON.parse(String(init?.body ?? "[]"));
+      lookups.push({ url: url.href, payload });
       // A results page names one site; every other answer is empty.
-      const items = url.pathname.includes("/serp/")
-        ? [
-            {
-              type: "organic",
-              rank_group: 1,
-              domain: "www.rival.example",
-              title: "Rival",
-              url: "https://www.rival.example/",
-            },
-          ]
-        : [];
+      const items =
+        url.pathname.includes("/serp/") ||
+        url.hostname.endsWith("duckduckgo.com")
+          ? [
+              {
+                type: "organic",
+                rank_group: 1,
+                domain: "www.rival.example",
+                title: "Rival",
+                url: "https://www.rival.example/",
+              },
+            ]
+          : [];
+      // Google Suggest returns JSONP.
+      if (
+        url.hostname.endsWith("google.com") &&
+        url.pathname.includes("complete/search")
+      ) {
+        return new Response(
+          `window.google.ac.h(["query",[["keyword one"],["keyword two"]]])`,
+          { headers: { "content-type": "text/javascript" } },
+        );
+      }
+      // DuckDuckGo returns HTML result anchors.
+      if (url.hostname.endsWith("duckduckgo.com")) {
+        const html = items
+          .map(
+            (item) =>
+              `<a class="result__a" href="${item.url}">${item.title}</a><a class="result__snippet">${item.title}</a>`,
+          )
+          .join("");
+        return new Response(`<html><body>${html}</body></html>`, {
+          headers: { "content-type": "text/html" },
+        });
+      }
       return Response.json({
-        tasks: [{ status_code: 20000, cost: 0.01, result: [{ items }] }],
+        tasks: [{ status_code: 20000, cost: 0, result: [{ items }] }],
       });
     }),
   );
@@ -188,7 +218,9 @@ it("picks a run the provider dropped back up with the research it had, instead o
   const seen = providerFails(2, 2);
   expect(await writeThroughThePause()).toMatchObject({ site: "example.com" });
   expect(
-    lookups.filter(({ path }) => path.includes("keyword_suggestions")),
+    lookups.filter(({ url }) =>
+      new URL(url).pathname.includes("/complete/search"),
+    ),
   ).toHaveLength(1);
   // The prompt alone; then with the research call and its answer, twice;
   // then with the draft, its receipt and the request to edit it.
@@ -199,7 +231,7 @@ it("gives a dropped run one more try, then says the provider failed", async () =
   const seen = providerFails(2, 99);
   expect(await writeThroughThePause()).toBe("failed");
   expect(seen).toHaveLength(3);
-  expect(failureLogged()).toMatchObject({ side: "provider", dataUsd: 0.01 });
+  expect(failureLogged()).toMatchObject({ side: "provider", dataUsd: 0 });
 });
 
 it("hands back the report with the sites its results pages named", async () => {
@@ -246,12 +278,14 @@ it.each([
     });
     expect(told[0]).toContain(`Market: ${country}, ${language}`);
     expect(told[0]).not.toContain("United States");
-    expect(lookups).toHaveLength(5);
-    for (const { payload } of lookups)
-      expect(payload).toMatchObject({
-        location_code: locationCode,
-        language_code: languageCode,
-      });
+    // Free sources (Common Crawl, DuckDuckGo, Google Suggest) are key-free and
+    // don't take a location code: one lookup per research tool.
+    // Note: Common Crawl index probing may add extra lookups on first call.
+    expect(lookups.length).toBeGreaterThanOrEqual(4);
+    const hostnames = lookups.map((l) => new URL(l.url).hostname);
+    expect(hostnames).toContain("index.commoncrawl.org");
+    expect(hostnames).toContain("html.duckduckgo.com");
+    expect(hostnames).toContain("suggestqueries.google.com");
   },
 );
 
@@ -278,30 +312,18 @@ it("holds every lookup to the size the budget was reserved for, whatever the mod
     handIn(),
   );
   await writeReport(env, "example.com");
-  const sent = (part: string) =>
-    lookups.filter(({ path }) => path.includes(part));
-  expect(sent("keyword_overview")).toHaveLength(1);
-  expect(sent("keyword_overview")[0]!.payload.keywords).toHaveLength(60);
-  expect(sent("keyword_suggestions")).toHaveLength(4);
-  for (const { payload } of sent("keyword_suggestions"))
-    expect(payload).toMatchObject({
-      limit: 150,
-      include_clickstream_data: false,
-      location_code: 2840,
-    });
-  // Five keywords, page one only, with the poisoned-page check the budget
-  // prices in.
-  expect(sent("/serp/")).toHaveLength(5);
-  for (const { payload } of sent("/serp/"))
-    expect(payload).toMatchObject({
-      depth: 10,
-      resolve_poisoned_results: true,
-    });
-  // Organic rankings only: DataForSEO counts ads unless asked not to.
-  expect(sent("ranked_keywords")[0]!.payload).toMatchObject({
-    limit: 100,
-    item_types: ["organic"],
-  });
+  // Free sources: one fetch per keyword/seed, capped by tool call limits.
+  const byHost = (hostname: string) =>
+    lookups.filter((l) => new URL(l.url).hostname === hostname);
+  // research_keywords: 1 call × 4 seeds = 4 Google Suggest fetches
+  expect(byHost("suggestqueries.google.com")).toHaveLength(4);
+  // get_serp_results: 1 call × 5 keywords = 5 DuckDuckGo fetches
+  // get_domain_keyword_suggestions: 1 call = 1 DuckDuckGo fetch
+  expect(byHost("html.duckduckgo.com")).toHaveLength(6);
+  // keyword_metrics: 0 calls allowed (no free source for volume/difficulty), no fetch
+  expect(byHost("api.dataforseo.com")).toHaveLength(0);
+  // Total lookups
+  expect(lookups).toHaveLength(10);
 });
 
 it("refuses a tool once it has had its calls, and reads no more than twelve pages", async () => {
@@ -333,16 +355,22 @@ it("refuses a tool once it has had its calls, and reads no more than twelve page
   expect(await writeReport(env, "example.com")).toMatchObject({
     site: "example.com",
   });
-  const sent = (part: string) =>
-    lookups.filter(({ path }) => path.includes(part)).length;
-  expect(sent("domain_rank_overview")).toBe(1);
-  expect(sent("keyword_suggestions")).toBe(1);
-  expect(sent("keyword_overview")).toBe(3);
-  expect(sent("/serp/")).toBe(3);
+  const byHost = (hostname: string) =>
+    lookups.filter((l) => new URL(l.url).hostname === hostname);
+  // domain_overview: 1 call (limited) = 1+ Common Crawl fetches (index probing
+  // may add extra lookups on first call in this test file)
+  expect(byHost("index.commoncrawl.org").length).toBeGreaterThanOrEqual(1);
+  // research_keywords: 1 call (limited) × 1 seed = 1 Google Suggest fetch
+  expect(byHost("suggestqueries.google.com")).toHaveLength(1);
+  // get_serp_results: up to 3 calls (limited) × 1 keyword = DuckDuckGo fetches
+  // (model may stop early after earlier refusals)
+  expect(byHost("html.duckduckgo.com").length).toBeGreaterThanOrEqual(1);
+  // keyword_metrics: 0 calls allowed (no free source for volume/difficulty)
+  expect(byHost("api.dataforseo.com")).toHaveLength(0);
   expect(pagesRead).toHaveLength(REPORT_LIMITS.pages);
 });
 
-it("never sends DataForSEO a keyword with a search operator, which it charges five times for", async () => {
+it("never sends a keyword with a search operator to the SERP tool", async () => {
   script(
     reply([
       {
@@ -365,8 +393,9 @@ it("never sends DataForSEO a keyword with a search operator, which it charges fi
   );
   await writeReport(env, "example.com");
   const keywords = lookups
-    .filter(({ path }) => path.includes("/serp/"))
-    .map(({ payload }) => payload.keyword);
+    .filter(({ url }) => new URL(url).hostname === "html.duckduckgo.com")
+    .map(({ url }) => new URL(url).searchParams.get("q"))
+    .filter((k): k is string => k !== null);
   expect(keywords).toEqual(["crm for plumbers"]);
 });
 

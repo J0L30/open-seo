@@ -60,7 +60,9 @@ export default {
   // What the gateway must hold before OpenSEO opens. What it may hold
   // (the feature says what is missing where it is used) is listed in an
   // optional feature too, under `features`. `why` is for whoever sets it.
-  // Through the gateway's AI proxy and its OPENROUTER_API_KEY.
+  // Through the gateway's AI proxy and its OPENROUTER_API_KEY. The free
+  // research tools use no paid provider: Google Suggest, DuckDuckGo HTML and
+  // Common Crawl are key-free.
   providers: [
     {
       id: "openrouter",
@@ -71,19 +73,6 @@ export default {
   // (integrationFetch). An approval covers the app; every call counts
   // against the install's organization (src/server/lib/gateway-attribution.ts).
   capabilities: {
-    // SEO data needs one of these two, so neither is required: each is an
-    // optional feature below, and without both every SEO data page says
-    // how to set one (src/server/lib/provider-access.ts).
-    dataforseo: {
-      access: "read",
-      why: "Keyword, SERP, backlink, local business and AI answer data, including scheduled rank checks. The value is `login:password` from the DataForSEO dashboard, or its base64.",
-    },
-    // DataForSEO's calls bought from treg's prepaid balance, for a gateway
-    // without a DataForSEO account (src/server/lib/dataforseo/treg.ts).
-    treg: {
-      access: "read",
-      why: "The same SEO data from DataForSEO, bought per call from a treg balance, for a gateway without a DataForSEO key.",
-    },
     // Audits run without it: the "Render JavaScript" option says an admin
     // sets it (src/server/lib/audit/rendering-policy.ts). The web research
     // MCP tools answer with a setup note without it (lib/context).
@@ -135,22 +124,6 @@ export default {
   ],
   // Optional, each all or nothing: OpenSEO opens without them.
   features: {
-    dataforseo: {
-      name: "DataForSEO",
-      why: "Keyword, SERP, backlink, local business and AI answer data, including scheduled rank checks. Set this or treg.",
-      steps: [
-        "Request API credentials at https://app.dataforseo.com/api-access",
-        "The value is your API login and password as `login:password`, or its base64.",
-      ],
-      capabilities: ["dataforseo"],
-    },
-    // Used only when the gateway has no DataForSEO key.
-    treg: {
-      name: "treg",
-      why: "The same SEO data without a DataForSEO account, bought per call from a prepaid treg balance. Set this or DataForSEO.",
-      steps: ["Create a team at https://treg.to and copy its API token."],
-      capabilities: ["treg"],
-    },
     // Audits run without it: the "Render JavaScript" option says an admin
     // sets it (src/server/lib/audit/rendering-policy.ts).
     rendering: {

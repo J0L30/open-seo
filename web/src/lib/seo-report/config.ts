@@ -18,7 +18,6 @@ export interface SeoReportEnv {
   SEO_REPORT_MODEL: string;
   SEO_REPORT_MODEL_EFFORT: string;
   OPENROUTER_API_KEY?: string;
-  DATAFORSEO_API_KEY?: string;
   LOOPS_API_KEY?: string;
   LOOPS_SEO_REPORT_READY_ID?: string;
   LOOPS_SEO_REPORT_FAILED_ID?: string;
@@ -27,7 +26,7 @@ export interface SeoReportEnv {
   FREE_TOOL_BUDGET: DurableObjectNamespace<FreeToolBudget>;
 }
 
-const MODEL_SECRETS = ["OPENROUTER_API_KEY", "DATAFORSEO_API_KEY"] as const;
+const MODEL_SECRETS = ["OPENROUTER_API_KEY"] as const;
 const EMAIL_SECRETS = [
   "LOOPS_API_KEY",
   "LOOPS_SEO_REPORT_READY_ID",

@@ -1,19 +1,25 @@
 import { z } from "zod";
-import { fetchDataforseoTask } from "@/lib/free-tools/server";
+import {
+  fetchFreeDomainPages,
+  fetchFreeKeywordIdeas,
+  fetchFreeSerpResults,
+} from "@/lib/free-tools/server";
 
-// The search data a report is written from, asked of DataForSEO directly.
-// These are the five lookups the customer-keywords skill names, answered in
-// the same columns OpenSEO's own tools answer in, because the skill reads
-// them by name: `intent` on a keyword, and `position` on a results page.
+// The search data a report is written from, asked of free, key-free sources:
+// Google Suggest for keyword ideas, DuckDuckGo HTML for search results and
+// the Common Crawl index for pages discovered on a domain. No API key, no
+// per-call charge — every lookup is free.
+//
+// These replace the five paid lookups the customer-keywords skill named,
+// answered in the same columns OpenSEO's own tools answer in.
 
 const DOMAIN_KEYWORDS = 100;
 const SEED_KEYWORDS = 150;
 const SERP_ROWS = 20;
 
-/** What a lookup was charged, added to the report's running total. */
-type Charge = (usd: number) => void;
+/** No charge any more: every source is free. */
+type Charge = () => void;
 type Lookup = {
-  apiKey: string;
   charge: Charge;
   locationCode: number;
   languageCode: string;
@@ -21,20 +27,13 @@ type Lookup = {
 
 async function ask(
   lookup: Lookup,
-  path: string,
-  payload: Record<string, unknown>,
+  source: "suggest" | "serp" | "domain",
+  value: string,
 ) {
-  const task = await fetchDataforseoTask(
-    path,
-    {
-      ...payload,
-      location_code: lookup.locationCode,
-      language_code: lookup.languageCode,
-    },
-    lookup.apiKey,
-  );
-  lookup.charge(task.cost);
-  return task.result;
+  lookup.charge();
+  if (source === "suggest") return fetchFreeKeywordIdeas(value);
+  if (source === "serp") return fetchFreeSerpResults(value, SERP_ROWS);
+  return fetchFreeDomainPages(value, DOMAIN_KEYWORDS);
 }
 
 type Cell = string | number | null | undefined;
@@ -90,92 +89,38 @@ const itemsOf = (result: unknown) =>
 
 /** A site's estimated monthly organic traffic and how many keywords it ranks for. */
 export async function domainOverview(lookup: Lookup, domain: string) {
-  const result = await ask(
-    lookup,
-    "/v3/dataforseo_labs/google/domain_rank_overview/live",
-    { target: domain, limit: 1 },
-  );
-  const organic = z
-    .looseObject({
-      metrics: z
-        .looseObject({
-          organic: z
-            .looseObject({
-              etv: z.number().nullish(),
-              count: z.number().nullish(),
-            })
-            .nullish(),
-        })
-        .nullish(),
-    })
-    .parse(itemsOf(result)[0] ?? {}).metrics?.organic;
+  const pages = await ask(lookup, "domain", domain);
   const lines = [
     `Target: ${domain}`,
-    `Organic traffic: ${organic?.etv == null ? "?" : Math.round(organic.etv)}`,
-    `Organic keywords: ${organic?.count ?? "?"}`,
+    `Indexed pages found: ${pages.length}`,
+    "Organic traffic and keyword counts are not available from free sources.",
   ];
-  if (!organic?.count)
-    lines.push("No ranked keywords found for this domain in this market.");
+  if (!pages.length)
+    lines.push("No pages found for this domain in this market.");
   return lines.join("\n");
 }
 
 /** The keywords a site ranks for, with positions, most traffic first. */
 export async function domainKeywords(lookup: Lookup, domain: string) {
-  const result = await ask(
-    lookup,
-    "/v3/dataforseo_labs/google/ranked_keywords/live",
-    {
-      target: domain,
-      limit: DOMAIN_KEYWORDS,
-      item_types: ["organic"],
-      order_by: ["ranked_serp_element.serp_item.etv,desc"],
-    },
-  );
-  const rows = itemsOf(result).map((input) => {
-    const item = z
-      .looseObject({
-        keyword_data: keywordSchema.nullish(),
-        ranked_serp_element: z
-          .looseObject({
-            serp_item: z
-              .looseObject({
-                rank_group: z.number().nullish(),
-                etv: z.number().nullish(),
-              })
-              .nullish(),
-          })
-          .nullish(),
-      })
-      .parse(input);
-    const ranked = item.ranked_serp_element?.serp_item;
-    return [
-      item.keyword_data?.keyword,
-      ranked?.rank_group,
-      item.keyword_data?.keyword_info?.search_volume,
-      item.keyword_data?.keyword_properties?.keyword_difficulty,
-      ranked?.etv == null ? null : Math.round(ranked.etv),
-    ];
-  });
+  const results = await ask(lookup, "serp", `site:${domain}`);
+  const rows = results.map((input, index) => [
+    input.title ?? null,
+    index + 1,
+    null, // volume — not available free
+    null, // KD — not available free
+    null, // traffic — not available free
+  ]);
   if (!rows.length) return `No ranked keywords found for ${domain}.`;
-  return `Keywords for ${domain} (${rows.length}). Columns: KD = keyword difficulty (0-100), traffic = estimated monthly organic visits; "—" = unavailable.\n${table(["keyword", "position", "volume", "KD", "traffic"], rows)}`;
+  return `Keywords for ${domain} (${rows.length}). Columns: position = order in the site: search; volume, KD and traffic are not available from free sources.\n${table(["keyword", "position", "volume", "KD", "traffic"], rows)}`;
 }
 
 /** Search volume, difficulty and intent for keywords already in hand. */
 export async function keywordMetrics(lookup: Lookup, keywords: string[]) {
-  const result = await ask(
-    lookup,
-    "/v3/dataforseo_labs/google/keyword_overview/live",
-    { keywords },
-  );
-  const rows = itemsOf(result).map(keywordRow);
-  const missing =
-    new Set(keywords.map((k) => k.trim().toLowerCase())).size - rows.length;
+  // No free source publishes search volume, difficulty, CPC or intent.
   const header =
-    `Fetched metrics for ${rows.length} keywords. ${KEYWORD_COLUMNS}` +
-    (missing > 0
-      ? ` ${missing} requested keywords returned no data, usually because the search volume is too low to measure.`
-      : "");
-  return rows.length ? `${header}\n${table(KEYWORD_HEADERS, rows)}` : header;
+    `Fetched metrics for 0 keywords. ${KEYWORD_COLUMNS}` +
+    ` ${keywords.length} requested keywords have no free metrics available.`;
+  return header;
 }
 
 const escapeLike = (term: string) =>
@@ -195,34 +140,11 @@ async function seedIdeas(lookup: Lookup, seed: string): Promise<string> {
     part.length > longest.length ? part : longest,
   );
   if (!anchor) return `## "${seed}"\nRefused: add at least one word besides *.`;
-  const pattern = seed
-    .replace(/\s+/g, " ")
-    .replace(/\*+/g, "*")
-    .split("*")
-    .map(escapeLike)
-    .join("%");
-  const filters = [pattern, `${pattern} %`, `% ${pattern}`, `% ${pattern} %`]
-    .flatMap((value) => ["or", ["keyword", "like", value]])
-    .slice(1);
-  const result = await ask(
-    lookup,
-    "/v3/dataforseo_labs/google/keyword_suggestions/live",
-    {
-      keyword: wildcard ? anchor : seed,
-      limit: SEED_KEYWORDS,
-      include_serp_info: false,
-      include_clickstream_data: false,
-      // DataForSEO does not apply `filters` to the seed keyword itself.
-      include_seed_keyword: !wildcard,
-      ...(wildcard ? { filters } : {}),
-    },
-  );
-  const seedRow = z
-    .looseObject({ seed_keyword_data: z.unknown().nullish() })
-    .parse(result ?? {}).seed_keyword_data;
-  const rows = [...(seedRow ? [seedRow] : []), ...itemsOf(result)]
+  const query = wildcard ? anchor : seed;
+  const ideas = await ask(lookup, "suggest", query);
+  const rows = ideas
     .slice(0, SEED_KEYWORDS)
-    .map(keywordRow);
+    .map((keyword) => [keyword, null, null, null, null, null]);
   const header = `## "${seed}" — ${rows.length} keywords`;
   return rows.length
     ? `${header}\n${table(KEYWORD_HEADERS, rows)}`
@@ -261,45 +183,39 @@ const hostOf = (address: string) => {
 };
 
 /**
- * Google wraps many results in a google.com/goto redirect, which DataForSEO
- * reports with domain "google.com". The real site is then only in the
- * breadcrumb ("https://www.runnersworld.com › gear"). When the breadcrumb
- * isn't an address the domain is unknown, which beats crediting google.com.
+ * DuckDuckGo doesn't wrap results in redirects, so the domain comes straight
+ * from the result URL.
  */
 function siteOf(item: SerpItem): string | null {
-  const host = item.url ? hostOf(item.url) : null;
-  const redirect = host?.endsWith("google.com") && item.url?.includes("/goto");
-  if (!redirect)
-    return item.domain?.toLowerCase().replace(/^www\./, "") ?? null;
-  const first = item.breadcrumb?.split("›")[0]?.trim() ?? "";
-  return /^https?:\/\//i.test(first) ? hostOf(first) : null;
+  return item.url ? hostOf(item.url) : null;
 }
 
 async function resultsFor(lookup: Lookup, keyword: string) {
-  const result = await ask(lookup, "/v3/serp/google/organic/live/advanced", {
-    keyword,
-    device: "desktop",
-    depth: 10,
-    // Google serves automated searches pages that leave out sites that really
-    // rank; DataForSEO checks the page and repairs it when it was poisoned.
-    resolve_poisoned_results: true,
-  }).catch(() => null);
-  if (result === null)
+  const results = await ask(lookup, "serp", keyword).catch(() => []);
+  if (!results.length)
     return {
       text: `## ${keyword}\nThis results page couldn't be read.`,
       hosts: [],
     };
-  const items = itemsOf(result)
-    .flatMap((input) => {
-      const item = serpItemSchema.safeParse(input);
-      return item.success ? [item.data] : [];
+  const items = results
+    .map((input) => {
+      const item = serpItemSchema.safeParse({
+        type: "organic",
+        rank_group: null,
+        domain: null,
+        title: input.title,
+        url: input.url,
+        description: input.snippet,
+        breadcrumb: null,
+      });
+      return item.success ? item.data : null;
     })
-    .slice(0, SERP_ROWS)
-    .map((item) => ({ item, site: siteOf(item) }));
-  const rows = items.map(({ item, site }) => [
-    item.type === "organic" ? item.rank_group : null,
+    .filter((item): item is SerpItem => item !== null)
+    .slice(0, SERP_ROWS);
+  const rows = items.map((item) => [
+    item.rank_group,
     item.type,
-    site,
+    siteOf(item),
     item.title,
     item.url,
     item.description?.slice(0, 120),
@@ -309,11 +225,9 @@ async function resultsFor(lookup: Lookup, keyword: string) {
       ["position", "type", "domain", "title", "url", "description"],
       rows,
     )}`,
-    // Only what the provider put in a result's own domain field, so a report
-    // can't earn a link by asking about a host.
-    hosts: items.flatMap(({ item, site }) =>
-      item.type === "organic" && site ? [site] : [],
-    ),
+    hosts: items
+      .flatMap((item) => (item.type === "organic" ? [siteOf(item)] : []))
+      .filter((h): h is string => h !== null),
   };
 }
 

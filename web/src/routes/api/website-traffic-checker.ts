@@ -1,23 +1,12 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { z } from "zod";
-import { countryLanguage } from "@/lib/free-tools/countries";
-import {
-  RANKED_KEYWORDS_ORDER,
-  readOrganicMetrics,
-  readRankedKeyword,
-  readRelevantPage,
-  RELEVANT_PAGES_ORDER,
-  type RankedKeywordRow,
-  type RelevantPageRow,
-} from "@/lib/free-tools/labs";
 import {
   cacheableJson,
   chargeToolBudget,
-  dataforseoKey,
+  circuitStates,
   failureResponse,
-  fetchDataforseoResult,
+  fetchFreeSerpResults,
   guardToolRequest,
-  itemsResultSchema,
   jsonResponse,
   readToolBody,
   normalizeDomain,
@@ -25,18 +14,30 @@ import {
   serviceUnavailable,
   writeCached,
 } from "@/lib/free-tools/server";
-import { freeTools } from "@/lib/free-tools/tool-pages";
 
-const TOOL = freeTools["website-traffic-checker"];
+const TOOL = "website-traffic-checker";
 const CACHE_TTL_SECONDS = 86_400;
 const ROW_LIMIT = 5;
 
 const requestSchema = z.object({
   target: z.string().trim().min(1, "Enter a domain").max(300),
   compare: z.string().trim().max(300).optional(),
-  locationCode: z.number().int(),
   turnstileToken: z.string().max(4096).optional(),
 });
+
+type RankedKeywordRow = {
+  keyword: string | null;
+  searchVolume: number | null;
+  difficulty: number | null;
+  position: number | null;
+  url: string | null;
+};
+
+type RelevantPageRow = {
+  url: string | null;
+  traffic: number | null;
+  keywords: number | null;
+};
 
 type DomainTraffic = {
   domain: string;
@@ -52,23 +53,33 @@ export const Route = createFileRoute("/api/website-traffic-checker")({
   server: {
     handlers: {
       POST: async ({ request }) => {
+        const correlationId =
+          request.headers.get("x-request-id") ?? crypto.randomUUID();
+        const log = (message: string, extra?: Record<string, unknown>) =>
+          console.log(
+            JSON.stringify({
+              event: "free_tool",
+              tool: TOOL,
+              correlationId,
+              message,
+              ...extra,
+            }),
+          );
+
         const body = await readToolBody(request);
         if (body instanceof Response) return body;
         const parsed = requestSchema.safeParse(body);
         if (!parsed.success) {
+          log("invalid_request");
           return jsonResponse(
             { error: parsed.error.issues[0]?.message ?? "Invalid request" },
             400,
           );
         }
 
-        const language = countryLanguage(parsed.data.locationCode);
-        if (!language) {
-          return jsonResponse({ error: "Pick a supported country" }, 400);
-        }
-
         const target = normalizeDomain(parsed.data.target);
         if (!target) {
+          log("invalid_domain", { target: parsed.data.target });
           return jsonResponse(
             { error: "Enter a valid domain, like example.com" },
             400,
@@ -84,11 +95,16 @@ export const Route = createFileRoute("/api/website-traffic-checker")({
           );
         }
 
-        const apiKey = dataforseoKey();
-        if (!apiKey) return serviceUnavailable(TOOL.slug);
+        const serpCircuit = circuitStates().find(
+          (c) => c.source === "duckduckgo",
+        );
+        if (serpCircuit?.state === "open") {
+          log("circuit_open", { source: "duckduckgo" });
+          return serviceUnavailable(TOOL);
+        }
 
         const blocked = await guardToolRequest({
-          tool: TOOL.slug,
+          tool: TOOL,
           request,
           turnstileToken: parsed.data.turnstileToken,
         });
@@ -96,23 +112,22 @@ export const Route = createFileRoute("/api/website-traffic-checker")({
 
         const domains =
           compare && compare !== target ? [target, compare] : [target];
-        const cacheKeys = domains.map(
-          (domain) => `organic-v2|${domain}|${parsed.data.locationCode}`,
-        );
+        const cacheKeys = domains.map((domain) => `traffic-v1|${domain}`);
         const cachedEntries = await Promise.all(
-          cacheKeys.map((key) => readCached<DomainTraffic>(TOOL.slug, key)),
+          cacheKeys.map((key) => readCached<DomainTraffic>(TOOL, key)),
         );
 
         const failed = cachedEntries.find((entry) => entry && !entry.ok);
         if (failed && !failed.ok) return failureResponse(failed.error);
 
         const misses = domains.filter((_, index) => !cachedEntries[index]);
-        // Three calls per domain (overview + keywords + pages); only
-        // uncached domains are charged, so compare mode can cost 3 or 6.
+        // Reserve budget for each domain we actually need to fetch. A failed
+        // fetch still consumes its reservation (abuse protection), but we
+        // don't over-reserve for cache hits.
         const overBudget = await chargeToolBudget({
-          tool: TOOL.slug,
+          tool: TOOL,
           request,
-          calls: misses.length * 3,
+          calls: misses.length,
         });
         if (overBudget) return overBudget;
 
@@ -120,19 +135,24 @@ export const Route = createFileRoute("/api/website-traffic-checker")({
           const fetched = new Map<string, DomainTraffic>();
           await Promise.all(
             misses.map(async (domain) => {
-              const snapshot = await fetchDomainTraffic(
+              log("calling_source", {
+                source: "duckduckgo",
                 domain,
-                parsed.data.locationCode,
-                language,
-                apiKey,
-              );
+                query: `site:${domain}`,
+              });
+              const snapshot = await fetchDomainTraffic(domain);
               fetched.set(domain, snapshot);
               await writeCached(
-                TOOL.slug,
-                `organic-v2|${domain}|${parsed.data.locationCode}`,
+                TOOL,
+                `traffic-v1|${domain}`,
                 { ok: true, data: snapshot },
                 CACHE_TTL_SECONDS,
               );
+              log("source_success", {
+                source: "duckduckgo",
+                domain,
+                pageCount: snapshot.topPages.length,
+              });
             }),
           );
 
@@ -143,20 +163,19 @@ export const Route = createFileRoute("/api/website-traffic-checker")({
 
           return cacheableJson(
             {
-              locationCode: parsed.data.locationCode,
               primary: results[0],
               comparison: results[1] ?? null,
             },
             CACHE_TTL_SECONDS,
           );
         } catch (err) {
-          console.error("Website traffic check error:", err);
+          log("source_failure", { error: String(err) });
           const message = "Traffic check failed. Please try again.";
           await Promise.all(
             misses.map((domain) =>
               writeCached(
-                TOOL.slug,
-                `organic-v2|${domain}|${parsed.data.locationCode}`,
+                TOOL,
+                `traffic-v1|${domain}`,
                 { ok: false, error: message },
                 120,
               ),
@@ -169,51 +188,37 @@ export const Route = createFileRoute("/api/website-traffic-checker")({
   },
 });
 
-async function fetchDomainTraffic(
-  domain: string,
-  locationCode: number,
-  languageCode: string,
-  apiKey: string,
-): Promise<DomainTraffic> {
-  const base = {
-    target: domain,
-    location_code: locationCode,
-    language_code: languageCode,
-  };
-
-  const [overviewRaw, keywordsRaw, pagesRaw] = await Promise.all([
-    fetchDataforseoResult(
-      "/v3/dataforseo_labs/google/domain_rank_overview/live",
-      { ...base, limit: 1 },
-      apiKey,
-    ),
-    fetchDataforseoResult(
-      "/v3/dataforseo_labs/google/ranked_keywords/live",
-      {
-        item_types: ["organic"],
-        ...base,
-        limit: ROW_LIMIT,
-        order_by: RANKED_KEYWORDS_ORDER,
-      },
-      apiKey,
-    ),
-    fetchDataforseoResult(
-      "/v3/dataforseo_labs/google/relevant_pages/live",
-      { ...base, limit: ROW_LIMIT, order_by: RELEVANT_PAGES_ORDER },
-      apiKey,
-    ),
-  ]);
-
-  const overviewItems = itemsResultSchema.parse(overviewRaw ?? {}).items ?? [];
-  const pages = itemsResultSchema.parse(pagesRaw ?? {});
+async function fetchDomainTraffic(domain: string): Promise<DomainTraffic> {
+  // `site:domain` shows the pages a search engine has indexed: the closest
+  // free equivalent to "top pages." Real traffic and keyword counts need a
+  // paid SERP dataset, so they stay null.
+  const results = await fetchFreeSerpResults(`site:${domain}`, ROW_LIMIT);
+  const topKeywords: Array<{
+    keyword: string | null;
+    searchVolume: number | null;
+    difficulty: number | null;
+    position: number | null;
+    url: string | null;
+  }> = results.map((result, index) => ({
+    keyword: result.title ?? null,
+    searchVolume: null,
+    difficulty: null,
+    position: index + 1,
+    url: result.url,
+  }));
+  const topPages = results.map((result) => ({
+    url: result.url,
+    traffic: null,
+    keywords: null,
+  }));
 
   return {
     domain,
-    ...readOrganicMetrics(overviewItems[0] ?? {}),
-    topKeywords: (itemsResultSchema.parse(keywordsRaw ?? {}).items ?? []).map(
-      readRankedKeyword,
-    ),
-    topPages: (pages.items ?? []).map(readRelevantPage),
-    totalPages: pages.total_count ?? null,
+    organicTraffic: null,
+    organicKeywords: null,
+    trafficValue: null,
+    topKeywords,
+    topPages,
+    totalPages: topPages.length ?? null,
   };
 }

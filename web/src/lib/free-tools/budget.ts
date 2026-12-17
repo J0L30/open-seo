@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
 import {
   ALL_TOOLS_CALLS_PER_DAY,
-  dataforseoCallsPerDay,
+  toolCallCeilingsPerDay,
   PER_IP_CALLS_PER_DAY,
   reservedMicroDollarsPerCall,
 } from "./spend";
@@ -67,7 +67,7 @@ export class FreeToolBudget extends DurableObject<BudgetEnv> {
         },
         {
           key: `tool:${tool}`,
-          ceiling: dataforseoCallsPerDay[tool],
+          ceiling: toolCallCeilingsPerDay[tool],
           reason: "tool" as const,
         },
         {
