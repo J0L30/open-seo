@@ -6,6 +6,7 @@ import {
   circuitStates,
   failureResponse,
   fetchFreeLinkingPages,
+  fetchUrlhaus,
   guardToolRequest,
   jsonResponse,
   readToolBody,
@@ -32,6 +33,7 @@ type BacklinkCheck = {
     referringDomains: number | null;
     brokenBacklinks: number | null;
   };
+  urlhaus: { urlStatus: string | null; threat: string | null } | null;
   topBacklinks: Array<{
     domainFrom: string | null;
     urlFrom: string | null;
@@ -83,8 +85,11 @@ export const Route = createFileRoute("/api/backlink-check")({
         const ccCircuit = circuitStates().find(
           (c) => c.source === "commoncrawl",
         );
-        if (ccCircuit?.state === "open") {
-          log("circuit_open", { source: "commoncrawl" });
+        const urlhausCircuit = circuitStates().find(
+          (c) => c.source === "urlhaus",
+        );
+        if (ccCircuit?.state === "open" && urlhausCircuit?.state === "open") {
+          log("circuit_open", { sources: ["commoncrawl", "urlhaus"] });
           return serviceUnavailable(TOOL);
         }
 
@@ -113,6 +118,11 @@ export const Route = createFileRoute("/api/backlink-check")({
         if (overBudget) return overBudget;
 
         try {
+          const urlhaus =
+            urlhausCircuit?.state !== "open"
+              ? await fetchUrlhaus(`https://${domain}`)
+              : null;
+
           log("calling_source", { source: "commoncrawl", target: domain });
           const linking = await fetchFreeLinkingPages(
             domain,
@@ -136,6 +146,9 @@ export const Route = createFileRoute("/api/backlink-check")({
               referringDomains: null,
               brokenBacklinks: null,
             },
+            urlhaus: urlhaus
+              ? { urlStatus: urlhaus.urlStatus, threat: urlhaus.threat }
+              : null,
             topBacklinks,
           };
 
@@ -146,8 +159,9 @@ export const Route = createFileRoute("/api/backlink-check")({
             CACHE_TTL_SECONDS,
           );
           log("source_success", {
-            source: "commoncrawl",
+            source: "backlink-check",
             backlinkCount: topBacklinks.length,
+            urlhaus: urlhaus?.urlStatus ?? null,
           });
           return cacheableJson(result, CACHE_TTL_SECONDS);
         } catch (err) {

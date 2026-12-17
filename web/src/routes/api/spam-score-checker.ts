@@ -6,6 +6,8 @@ import {
   circuitStates,
   failureResponse,
   fetchFreeLinkingPages,
+  fetchScanMalware,
+  fetchUrlhaus,
   guardToolRequest,
   jsonResponse,
   readToolBody,
@@ -31,13 +33,15 @@ type SpamCheck = {
   rank: number | null;
   backlinks: number | null;
   referringDomains: number | null;
+  urlhaus: { urlStatus: string | null; threat: string | null } | null;
+  scanMalware: { malicious: boolean | null; score: number | null } | null;
   worstBacklinks: Array<{
     domainFrom: string | null;
     urlFrom: string | null;
-    anchor: string | null;
-    dofollow: boolean | null;
-    domainRank: number | null;
-    spamScore: number | null;
+    anchor: null;
+    dofollow: null;
+    domainRank: null;
+    spamScore: null;
   }>;
 };
 
@@ -81,8 +85,20 @@ export const Route = createFileRoute("/api/spam-score-checker")({
         const ccCircuit = circuitStates().find(
           (c) => c.source === "commoncrawl",
         );
-        if (ccCircuit?.state === "open") {
-          log("circuit_open", { source: "commoncrawl" });
+        const urlhausCircuit = circuitStates().find(
+          (c) => c.source === "urlhaus",
+        );
+        const scanMalwareCircuit = circuitStates().find(
+          (c) => c.source === "scanmalware",
+        );
+        if (
+          ccCircuit?.state === "open" &&
+          urlhausCircuit?.state === "open" &&
+          scanMalwareCircuit?.state === "open"
+        ) {
+          log("circuit_open", {
+            sources: ["commoncrawl", "urlhaus", "scanmalware"],
+          });
           return serviceUnavailable(TOOL);
         }
 
@@ -112,6 +128,39 @@ export const Route = createFileRoute("/api/spam-score-checker")({
         if (overBudget) return overBudget;
 
         try {
+          const [urlhausResult, scanMalwareResult] = await Promise.allSettled([
+            urlhausCircuit?.state !== "open"
+              ? fetchUrlhaus(`https://${domain}`).then((r) => r ?? null)
+              : null,
+            scanMalwareCircuit?.state !== "open"
+              ? fetchScanMalware(`https://${domain}`).then((r) => r ?? null)
+              : null,
+          ]);
+
+          const urlhaus =
+            urlhausResult.status === "fulfilled" && urlhausResult.value
+              ? {
+                  urlStatus: urlhausResult.value.urlStatus,
+                  threat: urlhausResult.value.threat,
+                }
+              : null;
+          const scanMalware =
+            scanMalwareResult.status === "fulfilled" && scanMalwareResult.value
+              ? {
+                  malicious: scanMalwareResult.value.malicious,
+                  score: scanMalwareResult.value.score,
+                }
+              : null;
+
+          // Derive a spam score from the free signals: URLhaus malicious
+          // status, ScanMalware malicious flag/score. Null when no signal.
+          let spamScore: number | null = null;
+          if (urlhaus?.urlStatus === "malicious") spamScore = 100;
+          else if (scanMalware?.malicious) spamScore = 75;
+          else if (urlhaus?.threat) spamScore = 50;
+          else if (scanMalware?.score != null && scanMalware.score > 50)
+            spamScore = Math.round(scanMalware.score);
+
           log("calling_source", { source: "commoncrawl", target: domain });
           const linking = await fetchFreeLinkingPages(
             domain,
@@ -128,11 +177,13 @@ export const Route = createFileRoute("/api/spam-score-checker")({
 
           const result: SpamCheck = {
             target: domain,
-            spamScore: null,
+            spamScore,
             targetSpamScore: null,
             rank: null,
             backlinks: null,
             referringDomains: null,
+            urlhaus,
+            scanMalware,
             worstBacklinks,
           };
 
@@ -143,8 +194,9 @@ export const Route = createFileRoute("/api/spam-score-checker")({
             CACHE_TTL_SECONDS,
           );
           log("source_success", {
-            source: "commoncrawl",
+            source: "spam-score",
             linkCount: worstBacklinks.length,
+            spamScore,
           });
           return cacheableJson(result, CACHE_TTL_SECONDS);
         } catch (err) {

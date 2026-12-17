@@ -1,7 +1,9 @@
 /**
  * Free data sources for the free SEO tools. No API keys, no paid accounts:
  * Google Suggest for keyword ideas, DuckDuckGo HTML for search-result pages,
- * and the Common Crawl URL index for pages discovered on a domain.
+ * Common Crawl URL index for pages discovered on a domain, URLhaus and
+ * ScanMalware for malware/phishing checks, SSL Labs for TLS grades, and W3C
+ * Validator for HTML validity.
  *
  * Every fetch has a short timeout and a browser-like User-Agent so public
  * endpoints answer instead of blocking the Workers runtime.
@@ -206,6 +208,68 @@ export async function checkSourceHealth(): Promise<SourceHealth[]> {
       );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       await res.text();
+      return Date.now() - start;
+    }),
+  );
+
+  results.push(
+    await probeSource("urlhaus", async () => {
+      const start = Date.now();
+      const res = await fetch("https://urlhaus-api.abuse.ch/api/v1/url/", {
+        method: "POST",
+        headers: {
+          "User-Agent": UA,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: "url=https://example.com",
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return Date.now() - start;
+    }),
+  );
+
+  results.push(
+    await probeSource("scanmalware", async () => {
+      const start = Date.now();
+      const res = await fetch(
+        "https://scanmalware.com/api/scan?url=https://example.com",
+        {
+          headers: { "User-Agent": UA, Accept: "application/json" },
+          signal: AbortSignal.timeout(10_000),
+        },
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return Date.now() - start;
+    }),
+  );
+
+  results.push(
+    await probeSource("ssllabs", async () => {
+      const start = Date.now();
+      const res = await fetch(
+        "https://api.ssllabs.com/api/v3/analyze?host=example.com&publish=off&all=done",
+        {
+          headers: { "User-Agent": UA, Accept: "application/json" },
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return Date.now() - start;
+    }),
+  );
+
+  results.push(
+    await probeSource("w3c-validator", async () => {
+      const start = Date.now();
+      const res = await fetch(
+        "https://validator.w3.org/nu/?doc=https://example.com&out=json",
+        {
+          headers: { "User-Agent": UA, Accept: "application/json" },
+          signal: AbortSignal.timeout(10_000),
+        },
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return Date.now() - start;
     }),
   );
@@ -538,6 +602,167 @@ async function latestCrawlIndex(): Promise<string | null> {
   })();
 
   return latestIndexPromise;
+}
+
+// ---------------------------------------------------------------------------
+// URLhaus — malware/phishing URL database. No key.
+// POST https://urlhaus-api.abuse.ch/api/v1/url/ with body `url=<url>`
+// Returns { url_status: "malicious" | "online" | "offline" | ... }
+export type UrlhausResult = {
+  url: string;
+  urlStatus: string;
+  threat: string | null;
+  blacklist: string[] | null;
+};
+
+export async function fetchUrlhaus(url: string): Promise<UrlhausResult | null> {
+  return dedupe(`urlhaus|${url}`, async () => {
+    return withRetry("urlhaus", async () => {
+      const response = await fetch("https://urlhaus-api.abuse.ch/api/v1/url/", {
+        method: "POST",
+        headers: {
+          "User-Agent": UA,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: `url=${encodeURIComponent(url)}`,
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const body = (await response.json()) as {
+        query_status?: string;
+        url_status?: string;
+        threat?: string;
+        blacklist?: string[];
+      };
+      if (body.query_status !== "ok") return null;
+      return {
+        url,
+        urlStatus: body.url_status ?? "unknown",
+        threat: body.threat ?? null,
+        blacklist: body.blacklist ?? null,
+      };
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// ScanMalware — sandbox URL scan. No key.
+// GET https://scanmalware.com/api/scan?url=<url>
+export type ScanMalwareResult = {
+  url: string;
+  malicious: boolean;
+  score: number | null;
+  sources: string[] | null;
+};
+
+export async function fetchScanMalware(
+  url: string,
+): Promise<ScanMalwareResult | null> {
+  return dedupe(`scanmalware|${url}`, async () => {
+    return withRetry("scanmalware", async () => {
+      const target = new URL(url).toString();
+      const response = await fetch(
+        `https://scanmalware.com/api/scan?url=${encodeURIComponent(target)}`,
+        {
+          headers: { "User-Agent": UA, Accept: "application/json" },
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const body = (await response.json()) as {
+        malicious?: boolean;
+        score?: number;
+        sources?: string[];
+      };
+      return {
+        url: target,
+        malicious: body.malicious ?? false,
+        score: body.score ?? null,
+        sources: body.sources ?? null,
+      };
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// SSL Labs — deep SSL/TLS server analysis with A+ to F grade. No key.
+// GET https://api.ssllabs.com/api/v3/analyze?host=<host>&publish=off&all=done
+export type SslLabsResult = {
+  host: string;
+  grade: string | null;
+  gradeTrustIgnored: string | null;
+  hasWarnings: boolean | null;
+};
+
+export async function fetchSslLabs(
+  host: string,
+): Promise<SslLabsResult | null> {
+  return dedupe(`ssllabs|${host}`, async () => {
+    return withRetry("ssllabs", async () => {
+      const response = await fetch(
+        `https://api.ssllabs.com/api/v3/analyze?host=${encodeURIComponent(host)}&publish=off&all=done`,
+        {
+          headers: { "User-Agent": UA, Accept: "application/json" },
+          signal: AbortSignal.timeout(30_000),
+        },
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const body = (await response.json()) as {
+        endpoints?: Array<{
+          grade?: string;
+          gradeTrustIgnored?: string;
+          hasWarnings?: boolean;
+        }>;
+        status?: string;
+      };
+      const endpoint = body.endpoints?.[0];
+      return {
+        host,
+        grade: endpoint?.grade ?? null,
+        gradeTrustIgnored: endpoint?.gradeTrustIgnored ?? null,
+        hasWarnings: endpoint?.hasWarnings ?? null,
+      };
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// W3C Validator — validate HTML and check markup errors. No key.
+// GET https://validator.w3.org/nu/?doc=<url>&out=json
+export type W3CValidatorResult = {
+  url: string;
+  valid: boolean;
+  errorCount: number | null;
+  warningCount: number | null;
+};
+
+export async function fetchW3CValidator(
+  url: string,
+): Promise<W3CValidatorResult | null> {
+  return dedupe(`w3c|${url}`, async () => {
+    return withRetry("w3c-validator", async () => {
+      const response = await fetch(
+        `https://validator.w3.org/nu/?doc=${encodeURIComponent(url)}&out=json`,
+        {
+          headers: { "User-Agent": UA, Accept: "application/json" },
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const body = (await response.json()) as {
+        messages?: Array<{ type: string }>;
+      };
+      const messages = body.messages ?? [];
+      const errors = messages.filter((m) => m.type === "error").length;
+      const warnings = messages.filter((m) => m.type === "warning").length;
+      return {
+        url,
+        valid: errors === 0,
+        errorCount: errors,
+        warningCount: warnings,
+      };
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------
