@@ -1,13 +1,19 @@
 import { env } from "cloudflare:workers";
 import { z } from "zod";
-import { dataforseoCallsPerDay } from "@/lib/free-tools/spend";
+import { toolCallCeilingsPerDay } from "@/lib/free-tools/spend";
 import type {
   FreeToolBudget,
   BudgetReservation,
 } from "@/lib/free-tools/budget";
 import type { FreeToolSlug } from "@/lib/free-tools/tool-pages";
-
-const DATAFORSEO_BASE = "https://api.dataforseo.com";
+import {
+  checkSourceHealth,
+  circuitStates,
+  fetchCommonCrawlLinkingPages,
+  fetchCommonCrawlPages,
+  fetchDuckDuckGoResults,
+  fetchGoogleSuggest,
+} from "@/lib/free-tools/free-fetch";
 
 /** Every free tool shares the same per-visitor rate limiter. */
 type RateLimiter = {
@@ -15,9 +21,8 @@ type RateLimiter = {
 };
 
 type Bindings = {
-  DATAFORSEO_API_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
-  BACKLINK_CHECK_RATE_LIMIT?: RateLimiter;
+  FREE_TOOL_RATE_LIMIT?: RateLimiter;
   FREE_TOOL_BUDGET?: DurableObjectNamespace<FreeToolBudget>;
 };
 
@@ -48,7 +53,12 @@ export function jsonResponse(
 ) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json", ...headers },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      ...headers,
+    },
   });
 }
 
@@ -65,17 +75,42 @@ export function failureResponse(message: string) {
   });
 }
 
-export function dataforseoKey(): string | undefined {
-  return bindings().DATAFORSEO_API_KEY;
-}
-
 export function serviceUnavailable(tool: string) {
-  console.error(`Missing DATAFORSEO_API_KEY for ${tool}`);
+  console.error(`Free data source failed for ${tool}`);
   return jsonResponse({ error: "Service temporarily unavailable" }, 503);
 }
 
-const UNAVAILABLE =
-  "This tool is temporarily unavailable. Please try again later.";
+/** Keyword ideas from Google Suggest: free, no account. */
+async function fetchFreeKeywordIdeas(query: string): Promise<string[]> {
+  return fetchGoogleSuggest(query);
+}
+
+/** Organic search results scraped from DuckDuckGo HTML: free, no account. */
+async function fetchFreeSerpResults(
+  query: string,
+  limit = 10,
+): Promise<Array<{ url: string | null; title: string | null }>> {
+  const results = await fetchDuckDuckGoResults(query, limit);
+  return results.map((r) => ({ url: r.url, title: r.title }));
+}
+
+/** Crawled pages on a domain from Common Crawl: free, no account. */
+async function fetchFreeDomainPages(
+  domain: string,
+  limit = 20,
+): Promise<Array<{ url: string }>> {
+  return fetchCommonCrawlPages(domain, limit);
+}
+
+/** Crawled pages on other domains that may link to the target: free, no account. */
+async function fetchFreeLinkingPages(
+  target: string,
+  limit = 20,
+): Promise<Array<{ url: string; domainFrom: string | null }>> {
+  return fetchCommonCrawlLinkingPages(target, limit);
+}
+
+const UNAVAILABLE = "This tool is temporarily unavailable. Please try again.";
 const turnstileResultSchema = z.object({
   success: z.boolean(),
   hostname: z.string().optional(),
@@ -149,7 +184,7 @@ export async function verifyToolRequest(input: {
   turnstileToken?: string;
   partnerOrigins?: string[];
 }): Promise<{ host: string } | { refused: ToolGuard }> {
-  const { TURNSTILE_SECRET_KEY, BACKLINK_CHECK_RATE_LIMIT } = bindings();
+  const { TURNSTILE_SECRET_KEY, FREE_TOOL_RATE_LIMIT } = bindings();
   const url = new URL(input.request.url);
   const allowed = [url.origin, ...(input.partnerOrigins ?? [])];
   const origin = input.request.headers.get("origin");
@@ -159,16 +194,16 @@ export async function verifyToolRequest(input: {
   const secret = TURNSTILE_SECRET_KEY?.trim();
   if (
     !import.meta.env.DEV &&
-    (!secret || /^[123]x0+/.test(secret) || !BACKLINK_CHECK_RATE_LIMIT || !ip)
+    (!secret || /^[123]x0+/.test(secret) || !FREE_TOOL_RATE_LIMIT || !ip)
   ) {
     console.error(`Missing production abuse protection for ${input.tool}`);
     return { refused: ToolGuard.Unavailable };
   }
   // Across all tools, before Siteverify, so switching tools cannot reset the
   // allowance and invalid tokens cannot flood the verification service.
-  if (BACKLINK_CHECK_RATE_LIMIT) {
+  if (FREE_TOOL_RATE_LIMIT) {
     try {
-      const { success } = await BACKLINK_CHECK_RATE_LIMIT.limit({
+      const { success } = await FREE_TOOL_RATE_LIMIT.limit({
         key: `free-tools:${ip ?? "local"}`,
       });
       if (!success) return { refused: ToolGuard.RateLimited };
@@ -250,8 +285,8 @@ export async function chargeToolBudget(input: {
   request: Request;
   calls: number;
 }): Promise<Response | null> {
-  if (dataforseoCallsPerDay[input.tool] === null || input.calls <= 0)
-    return null;
+  const ceiling = toolCallCeilingsPerDay[input.tool];
+  if (ceiling === null || input.calls <= 0) return null;
   const namespace = bindings().FREE_TOOL_BUDGET;
   if (!namespace) return jsonResponse({ error: UNAVAILABLE }, 503);
   try {
@@ -290,21 +325,30 @@ export async function chargeToolBudget(input: {
 
 type CachedEnvelope<T> = { ok: true; data: T } | { ok: false; error: string };
 
-function cacheStore(): Cache {
-  return (caches as unknown as { default: Cache }).default;
+function cacheStore(): Cache | null {
+  try {
+    return (caches as unknown as { default: Cache })?.default ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function cacheHost(): string {
+  const url = new URL(env.FREE_TOOL_API_HOST ?? "https://openseo.so");
+  return url.origin;
 }
 
 function cacheRequest(tool: string, key: string): Request {
-  return new Request(
-    `https://openseo.so/api/${tool}/${encodeURIComponent(key)}`,
-  );
+  return new Request(`${cacheHost()}/api/${tool}/${encodeURIComponent(key)}`);
 }
 
 export async function readCached<T>(
   tool: string,
   key: string,
 ): Promise<CachedEnvelope<T> | null> {
-  const hit = await cacheStore().match(cacheRequest(tool, key));
+  const store = cacheStore();
+  if (!store) return null;
+  const hit = await store.match(cacheRequest(tool, key));
   if (!hit) return null;
   return (await hit.json().catch(() => null)) as CachedEnvelope<T> | null;
 }
@@ -315,83 +359,26 @@ export async function writeCached(
   envelope: CachedEnvelope<unknown>,
   ttlSeconds: number,
 ): Promise<void> {
+  const store = cacheStore();
+  if (!store) return;
   const body = jsonResponse(envelope, 200, {
     "Cache-Control": `public, max-age=${ttlSeconds}`,
   });
-  await cacheStore()
-    .put(cacheRequest(tool, key), body)
-    .catch(() => {});
-}
-
-// ---------------------------------------------------------------------------
-// DataForSEO
-// ---------------------------------------------------------------------------
-
-// DataForSEO task envelope: HTTP 200 with per-task status codes; 20000 = ok.
-const taskEnvelopeSchema = z.object({
-  tasks: z
-    .array(
-      z
-        .object({
-          status_code: z.number().optional(),
-          status_message: z.string().optional(),
-          cost: z.number().optional(),
-          result: z
-            .array(z.record(z.string(), z.unknown()))
-            .nullable()
-            .optional(),
-        })
-        .passthrough(),
-    )
-    .optional(),
-});
-
-export async function fetchDataforseoResult(
-  path: string,
-  payload: Record<string, unknown>,
-  apiKey: string,
-) {
-  return (await fetchDataforseoTask(path, payload, apiKey)).result;
-}
-
-/** The task's first result block, and what DataForSEO charged for the task. */
-export async function fetchDataforseoTask(
-  path: string,
-  payload: Record<string, unknown>,
-  apiKey: string,
-) {
-  const response = await fetch(`${DATAFORSEO_BASE}${path}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Basic ${apiKey}`,
-    },
-    body: JSON.stringify([payload]),
-    signal: AbortSignal.timeout(30_000),
+  await store.put(cacheRequest(tool, key), body).catch((err) => {
+    console.warn(`Cache write failed for ${tool}:${key}`, err);
   });
-  if (!response.ok) {
-    throw new Error(`DataForSEO HTTP ${response.status} on ${path}`);
-  }
-  const task = taskEnvelopeSchema.parse(await response.json()).tasks?.[0];
-  // "No Search Results" is a successful empty result, not a failure — an
-  // obscure keyword or an unknown domain lands here. Match on the message, not
-  // the 40501 code alone: that code also covers validation rejections like
-  // "Invalid Field: 'target'.", which are real charged failures we must
-  // surface. Mirrors isNoResultsTask in src/server/lib/dataforseo/envelope.ts.
-  const noResults =
-    task?.status_message?.toLowerCase().includes("no search results") ?? false;
-  if (!task || (task.status_code !== 20000 && !noResults)) {
-    throw new Error(
-      `DataForSEO task ${task?.status_code ?? "missing"} on ${path}: ${task?.status_message ?? "no task"}`,
-    );
-  }
-  return { result: task.result?.[0] ?? null, cost: task.cost ?? 0 };
 }
 
-/** `result[0].items` for the endpoints that return a single result block. */
-export const itemsResultSchema = z
-  .object({
-    items: z.array(z.record(z.string(), z.unknown())).nullable().optional(),
-    total_count: z.number().nullable().optional(),
-  })
-  .passthrough();
+// ---------------------------------------------------------------------------
+// Free data sources: Google Suggest, DuckDuckGo HTML, Common Crawl index.
+// No API keys, no paid accounts. See free-fetch.ts.
+// ---------------------------------------------------------------------------
+
+export {
+  fetchFreeDomainPages,
+  fetchFreeKeywordIdeas,
+  fetchFreeLinkingPages,
+  fetchFreeSerpResults,
+  checkSourceHealth,
+  circuitStates,
+};

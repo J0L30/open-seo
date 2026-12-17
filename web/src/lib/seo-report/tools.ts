@@ -23,7 +23,7 @@ import {
 export const TOOL_LIMITS = {
   get_domain_overview: { calls: 1 },
   get_domain_keyword_suggestions: { calls: 1 },
-  get_keyword_metrics: { calls: 3, keywords: 60 },
+  get_keyword_metrics: { calls: 0, keywords: 0 },
   research_keywords: { calls: 1, seeds: 4 },
   get_serp_results: { calls: 3, keywords: 5 },
   read_page: { calls: REPORT_LIMITS.pages },
@@ -35,8 +35,8 @@ const MAX_RESULT_CHARACTERS = 60_000;
 const MAX_KEYWORD_CHARACTERS = 80;
 const MAX_REPORT_CHARACTERS = 60_000;
 
-// DataForSEO charges five times as much for a results page whose keyword
-// holds one of Google's search operators. These are the sixteen it names.
+// No free source publishes search volume, difficulty, CPC or intent, so this
+// tool is held at zero calls: the model is told immediately not to bother.
 const SEARCH_OPERATOR =
   /\b(allinanchor|allintext|allintitle|allinurl|cache|define|definition|filetype|id|inanchor|info|intext|intitle|inurl|link|site):/i;
 
@@ -88,7 +88,7 @@ export interface Run {
   /** Sites named on the results pages it checked, which the report may link to. */
   hosts: Set<string>;
   robots: RobotsCache;
-  /** What DataForSEO has charged this report. */
+  /** What DataForSEO has charged this report — always 0 now (free sources). */
   dataUsd: number;
 }
 export const newRun = (
@@ -120,10 +120,11 @@ const phrases = (values: string[], most: number) =>
     .slice(0, most);
 
 /**
- * `apiKey` is DataForSEO's. Without one (the local stand-in, whose model
- * calls nothing) the research tools are left out.
+ * The research tools now use free, key-free sources (Google Suggest,
+ * DuckDuckGo HTML, Common Crawl). `apiKey` is no longer needed — every
+ * report gets the research tools regardless.
  */
-export function reportTools(apiKey: string | null, run: Run): ToolSet {
+export function reportTools(run: Run): ToolSet {
   /** A tool that answers with text, held to its call count and a readable size. */
   const limited = <Input>(
     name: ToolName,
@@ -152,15 +153,11 @@ export function reportTools(apiKey: string | null, run: Run): ToolSet {
       inputSchema: submissionSchema,
     }),
   };
-  if (!apiKey) return handIn;
 
   const lookup = {
-    apiKey,
+    charge: () => {},
     locationCode: run.locationCode,
     languageCode: run.languageCode,
-    charge: (usd: number) => {
-      run.dataUsd += usd;
-    },
   };
   const domainInput = z.object({
     domain: z.string().describe("A domain, like example.com."),
@@ -188,7 +185,7 @@ export function reportTools(apiKey: string | null, run: Run): ToolSet {
     ),
     get_keyword_metrics: limited(
       "get_keyword_metrics",
-      `Get search volume, keyword difficulty, CPC and search intent for up to ${TOOL_LIMITS.get_keyword_metrics.keywords} keywords you already have. Keywords too rare to measure come back without a row.`,
+      "No free source publishes search volume, keyword difficulty, CPC or search intent. This tool is refused immediately; use research_keywords for keyword ideas instead.",
       z.object({
         keywords: z.array(z.string()).min(1),
         includeMonthlyTrends: z.boolean().optional(),

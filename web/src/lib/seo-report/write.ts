@@ -17,9 +17,6 @@ import {
 import { SEO_REPORT_MODEL_USD } from "@/lib/free-tools/spend";
 import {
   reportModelConfig,
-  secret,
-  StandIn,
-  usesStandIn,
   type ModelConfig,
   type SeoReportEnv,
 } from "./config";
@@ -252,12 +249,7 @@ export async function writeReport(
   };
   try {
     const model = await reportModel(env, config, site);
-    const tools = reportTools(
-      usesStandIn(env, StandIn.Model)
-        ? null
-        : secret(env, "DATAFORSEO_API_KEY"),
-      run,
-    );
+    const tools = reportTools(run);
     const abortSignal = AbortSignal.timeout(RUN_MS);
     // Counted over the whole run, so a resumed run gets no new allowance.
     // The dollar limit looks one call ahead: the run stops before a call

@@ -5,13 +5,17 @@ import type { FreeToolSlug } from "@/lib/free-tools/tool-pages";
  * registry on purpose: a copy edit to a tool's name or blurb must not be able
  * to move a spend ceiling.
  *
- * Every number below counts BILLABLE DATAFORSEO CALLS PER DAY, not tool runs —
- * one traffic check is three calls, one competitor analysis with your own
- * domain is five. `null` means the tool makes no paid call at all.
+ * Every number below counts TOOL CALLS PER DAY, not provider calls — one
+ * traffic check is one call, one competitor analysis is one call. `null` means
+ * the tool makes no call at all (domain-age-checker, serp-simulator).
  *
  * The SEO report is the exception: it counts REPORTS. One report makes many
  * provider calls and pays a model too, so it reserves its whole ceiling once,
  * as a single unit, before it starts.
+ *
+ * All sources are now free (Google Suggest, DuckDuckGo HTML, Common Crawl),
+ * so every call costs $0. The per-tool and per-visitor call ceilings remain
+ * for abuse protection only. Revisit when result limits or SERP depth change.
  *
  * Reservations are atomic in a Durable Object per UTC day. Reserve before
  * contacting the provider, including attempts that subsequently fail.
@@ -71,7 +75,7 @@ export const SEO_REPORT_MODEL_PRICES: Record<string, ModelPrice> = {
   },
 };
 
-export const dataforseoCallsPerDay = {
+export const toolCallCeilingsPerDay = {
   "backlink-checker": 1000,
   "competitor-keyword-finder": 2000,
   "keyword-generator": 2000,
@@ -83,26 +87,23 @@ export const dataforseoCallsPerDay = {
   "seo-report": SEO_REPORTS_PER_DAY,
 } satisfies Record<FreeToolSlug, number | null>;
 
-/** Ceiling across every paid tool combined, below the sum of the per-tool caps. */
+/** Ceiling across every tool combined, below the sum of the per-tool caps. */
 export const ALL_TOOLS_CALLS_PER_DAY = 6000;
 
-/** Ceiling for one visitor across every paid tool, on top of the 5/min limit. */
+/** Ceiling for one visitor across every tool, on top of the 5/min limit. */
 export const PER_IP_CALLS_PER_DAY = 40;
 
 /** Conservative USD ceilings in millionths, at the routes' fixed result limits.
- * Revisit when provider pricing, endpoints, row limits, or SERP depth change.
- * No refunds: failed or partially completed upstream requests remain reserved.
+ * All sources are now free (Google Suggest, DuckDuckGo HTML, Common Crawl),
+ * so every call costs nothing. The per-tool and per-visitor call ceilings
+ * remain for abuse protection. Revisit when result limits or SERP depth change.
  */
 export const reservedMicroDollarsPerCall = {
-  "backlink-checker": 25_000,
-  "competitor-keyword-finder": 15_000,
-  "keyword-generator": 15_000,
-  "website-traffic-checker": 15_000,
-  "competitor-analysis": 15_000,
-  "spam-score-checker": 25_000,
-  // One whole report: $1 of model, which a run can't pass (it stops before a
-  // call that could, SEO_REPORT_MODEL_USD), and $0.24 of search data at the
-  // call counts and sizes in seo-report/tools.ts. The rest is room for a
-  // change in DataForSEO's prices. A test recomputes the sum.
-  "seo-report": 1_500_000,
+  "backlink-checker": 0,
+  "competitor-keyword-finder": 0,
+  "keyword-generator": 0,
+  "website-traffic-checker": 0,
+  "competitor-analysis": 0,
+  "spam-score-checker": 0,
+  "seo-report": 0,
 } as const;
