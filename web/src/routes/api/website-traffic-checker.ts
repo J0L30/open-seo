@@ -6,6 +6,8 @@ import {
   circuitStates,
   failureResponse,
   fetchFreeSerpResults,
+  fetchSslLabs,
+  fetchW3CValidator,
   guardToolRequest,
   jsonResponse,
   readToolBody,
@@ -44,6 +46,8 @@ type DomainTraffic = {
   organicTraffic: number | null;
   organicKeywords: number | null;
   trafficValue: number | null;
+  sslGrade: string | null;
+  htmlValid: boolean | null;
   topKeywords: RankedKeywordRow[];
   topPages: RelevantPageRow[];
   totalPages: number | null;
@@ -98,8 +102,18 @@ export const Route = createFileRoute("/api/website-traffic-checker")({
         const serpCircuit = circuitStates().find(
           (c) => c.source === "duckduckgo",
         );
-        if (serpCircuit?.state === "open") {
-          log("circuit_open", { source: "duckduckgo" });
+        const sslCircuit = circuitStates().find((c) => c.source === "ssllabs");
+        const w3cCircuit = circuitStates().find(
+          (c) => c.source === "w3c-validator",
+        );
+        if (
+          serpCircuit?.state === "open" &&
+          sslCircuit?.state === "open" &&
+          w3cCircuit?.state === "open"
+        ) {
+          log("circuit_open", {
+            sources: ["duckduckgo", "ssllabs", "w3c-validator"],
+          });
           return serviceUnavailable(TOOL);
         }
 
@@ -192,7 +206,13 @@ async function fetchDomainTraffic(domain: string): Promise<DomainTraffic> {
   // `site:domain` shows the pages a search engine has indexed: the closest
   // free equivalent to "top pages." Real traffic and keyword counts need a
   // paid SERP dataset, so they stay null.
-  const results = await fetchFreeSerpResults(`site:${domain}`, ROW_LIMIT);
+  const [serpResults, sslResult, w3cResult] = await Promise.allSettled([
+    fetchFreeSerpResults(`site:${domain}`, ROW_LIMIT),
+    fetchSslLabs(domain),
+    fetchW3CValidator(`https://${domain}`),
+  ]);
+
+  const results = serpResults.status === "fulfilled" ? serpResults.value : [];
   const topKeywords: Array<{
     keyword: string | null;
     searchVolume: number | null;
@@ -212,11 +232,22 @@ async function fetchDomainTraffic(domain: string): Promise<DomainTraffic> {
     keywords: null,
   }));
 
+  const sslGrade =
+    sslResult.status === "fulfilled" && sslResult.value
+      ? sslResult.value.grade
+      : null;
+  const htmlValid =
+    w3cResult.status === "fulfilled" && w3cResult.value
+      ? w3cResult.value.valid
+      : null;
+
   return {
     domain,
     organicTraffic: null,
     organicKeywords: null,
     trafficValue: null,
+    sslGrade,
+    htmlValid,
     topKeywords,
     topPages,
     totalPages: topPages.length ?? null,

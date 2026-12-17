@@ -13,6 +13,10 @@ import {
   fetchCommonCrawlPages,
   fetchDuckDuckGoResults,
   fetchGoogleSuggest,
+  fetchScanMalware,
+  fetchSslLabs,
+  fetchUrlhaus,
+  fetchW3CValidator,
 } from "@/lib/free-tools/free-fetch";
 
 /** Every free tool shares the same per-visitor rate limiter. */
@@ -379,6 +383,10 @@ export {
   fetchFreeKeywordIdeas,
   fetchFreeLinkingPages,
   fetchFreeSerpResults,
+  fetchScanMalware,
+  fetchSslLabs,
+  fetchUrlhaus,
+  fetchW3CValidator,
   checkSourceHealth,
   circuitStates,
 };
